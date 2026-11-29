@@ -1,5 +1,5 @@
 import React, { useEffect, useState, useCallback, useMemo, useRef } from 'react';
-import { init, Action, AuthType, AuthStatus, SpotterExperienceVersion, logout, getSessionInfo } from '@thoughtspot/visual-embed-sdk';
+import { init, Action, AuthType, AuthStatus, HostEvent, SpotterExperienceVersion, logout, getSessionInfo } from '@thoughtspot/visual-embed-sdk';
 import { SpotterEmbed, useEmbedRef } from '@thoughtspot/visual-embed-sdk/react';
 import { useAnswerNotification } from './useAnswerNotification';
 import { useSpotterAnalytics } from './useSpotterAnalytics';
@@ -7,6 +7,7 @@ import { useConversationActivity } from './useConversationActivity';
 import { useShareAnalytics } from './useShareAnalytics';
 import { useEmbedErrors } from './useEmbedErrors';
 import { useOrgs } from './useOrgs';
+import { usePrefersDark } from './usePrefersDark';
 import { OrgSwitcher } from './OrgSwitcher';
 import { AppearanceButton } from './AppearanceButton';
 import { initAnalytics, identify, track, setOrg } from './analytics';
@@ -367,6 +368,33 @@ function SpotterPage({ tsHost, appVersion, onSignOut, onAuthLost }) {
   });
   const hostLabel = getHostLabel(tsHost);
 
+  // The embed does not follow the window's color scheme by itself: the host
+  // application owns its appearance and has to say which one it wants (SDK
+  // 1.54.2+, cluster 26.12+). Clusters older than that ignore both the flag
+  // and the event, and keep following prefers-color-scheme as they always did.
+  //
+  // Two halves, because the SDK's React wrapper rebuilds the iframe whenever a
+  // prop changes. The embed is built with the appearance in force at that
+  // moment — frozen per build, so a later switch does not change the prop and
+  // throw the conversation away — and switches after that are sent to the
+  // running embed as an event.
+  const prefersDark = usePrefersDark();
+  const builtWith = useRef(null);
+  if (builtWith.current?.epoch !== epoch) builtWith.current = { epoch, dark: prefersDark };
+  const embedBuiltDark = builtWith.current.dark;
+  const appliedDark = useRef(embedBuiltDark);
+  useEffect(() => { appliedDark.current = embedBuiltDark; }, [epoch, embedBuiltDark]);
+  useEffect(() => {
+    if (appliedDark.current === prefersDark) return;
+    appliedDark.current = prefersDark;
+    try {
+      // Rejects where the embed has no dark appearance to switch to; there is
+      // nothing to do about that here, and the app's own screens still follow.
+      Promise.resolve(embedRef.current?.trigger(HostEvent.UpdateTheme, { isDarkMode: prefersDark }))
+        .catch(() => {});
+    } catch { /* embed not rendered yet; it is built with the current value */ }
+  }, [prefersDark, embedRef]);
+
   // The SDK's React wrapper deep-compares its listeners and, when any of them
   // changes identity, destroys the iframe and builds a new one — reloading all
   // of ThoughtSpot and dropping the conversation on screen. Merging inline gave
@@ -438,6 +466,7 @@ function SpotterPage({ tsHost, appVersion, onSignOut, onAuthLost }) {
               ref={embedRef}
               frameParams={{ width: '100%', height: '100%' }}
               worksheetId="auto_mode"
+              isDarkMode={embedBuiltDark}
               updatedSpotterChatPrompt={true}
               // Lets users interrupt a long generation (26.5+)
               enableStopAnswerGenerationEmbed={true}
