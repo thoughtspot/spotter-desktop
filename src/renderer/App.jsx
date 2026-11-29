@@ -230,6 +230,8 @@ function LoginPage({ tsHost, sessionExpired, onAuthDone, onBack }) {
       const result = await window.electronAPI?.openAuthWindow();
       if (result?.success) {
         onAuthDone();
+      } else if (result?.reason === 'unreachable') {
+        setError('Could not reach the sign-in page. Check your connection and try again.');
       } else {
         setError('Sign in was cancelled or timed out. Please try again.');
       }

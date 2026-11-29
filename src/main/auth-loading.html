@@ -2,7 +2,10 @@
 <html lang="en">
 <head>
 <meta charset="UTF-8" />
-<!-- Shown in the auth window while the identity provider is contacted. Kept
+<!-- Shown in the auth window while the identity provider is contacted. main.js
+     writes this markup into the window's blank document instead of navigating
+     to this file (see open-auth-window for why), so it must not reference
+     anything by relative URL. Kept
      self-contained — no fonts, images or scripts from the network — so it
      paints instantly and works before any connection is established. Tokens
      mirror src/renderer/styles.css, dark set included, so the wait looks like part of the app. -->
@@ -79,6 +82,7 @@
   /* Revealed only if the wait runs long, so a fast sign-in never shows it. */
   .hint {
     font-size: 12px; color: var(--text-faint); max-width: 300px; line-height: 1.5;
+    text-align: center;
     opacity: 0; transition: opacity 0.6s ease;
   }
   .hint.show { opacity: 1; }

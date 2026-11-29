@@ -1,5 +1,6 @@
 const { app, BrowserWindow, Notification, dialog, session, ipcMain, shell, screen, nativeTheme, powerMonitor } = require('electron');
 const path = require('path');
+const fs = require('fs');
 const config = require('./config');
 const orgs = require('./orgs');
 const user = require('./user');
@@ -426,16 +427,42 @@ ipcMain.handle('open-auth-window', async () => {
     // Reaching the identity provider is network-bound and can take several
     // seconds, during which the window would otherwise be an empty rectangle.
     // Paint a local splash first and let the real navigation replace it when it
-    // commits. Awaiting the splash matters: starting both at once cancels the
-    // file:// load before it is on screen.
+    // commits.
     //
-    // The file:// navigation is ignored by the did-navigate completion check
-    // below, which only accepts URLs on the ThoughtSpot origin.
-    authWin.loadFile(AUTH_LOADING_HTML)
+    // The splash is written into the window's blank document rather than
+    // navigated to. Navigating to it — as a file:// or data: URL alike — made
+    // the sign-in navigation that follows stall for good whenever ThoughtSpot's
+    // service worker was already registered in this session, which it is after
+    // any earlier sign-in: the cluster's redirect to the identity provider was
+    // received and never followed. A window that has only ever shown its
+    // initial blank document does not hit this.
+    const showSplash = async () => {
+      const html = await fs.promises.readFile(AUTH_LOADING_HTML, 'utf8');
+      await authWin.loadURL('about:blank');
+      await authWin.webContents.executeJavaScript(
+        `document.open(); document.write(${JSON.stringify(html)}); document.close();`
+      );
+    };
+    showSplash()
       .catch(() => { /* a missing splash must not block signing in */ })
       .then(() => {
-        if (!authWin.isDestroyed()) authWin.loadURL(`${tsHost}/callosum/v1/oidc/login`);
+        if (authWin.isDestroyed()) return;
+        // Rejections are handled by did-fail-load below. The promise also
+        // rejects with ERR_ABORTED when the identity provider redirects from
+        // script mid-load, which is part of a healthy sign-in.
+        authWin.loadURL(`${tsHost}/callosum/v1/oidc/login`).catch(() => {});
       });
+
+    // If the sign-in page cannot be reached at all, say so instead of leaving
+    // the splash spinning until the timeout. Only before the first remote page
+    // is on screen: after that the identity provider is showing its own UI and
+    // a failed step there is its to report.
+    let remotePageShown = false;
+    authWin.webContents.on('did-fail-load', (_e, errorCode, _desc, _url, isMainFrame) => {
+      const ERR_ABORTED = -3;
+      if (!isMainFrame || errorCode === ERR_ABORTED || remotePageShown) return;
+      finish({ success: false, reason: 'unreachable' });
+    });
 
     // Some identity providers open the login step with window.open. Keep it inside
     // this window so the resulting cookies land in the shared session, instead of
@@ -455,6 +482,7 @@ ipcMain.handle('open-auth-window', async () => {
 
     // Detect auth completion: ThoughtSpot redirects back to its main app after OIDC
     authWin.webContents.on('did-navigate', (_e, url) => {
+      if (protocolOf(url) === 'https:') remotePageShown = true;
       if (
         isSameOrigin(url, tsHost) &&
         !url.includes('/authorize') &&
