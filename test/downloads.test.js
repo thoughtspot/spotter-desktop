@@ -30,3 +30,32 @@ test('an empty name falls back to a generic one', () => {
   assert.equal(uniquePath('/dl', '', taken()), '/dl/download');
   assert.equal(uniquePath('/dl', undefined, taken()), '/dl/download');
 });
+
+const { isTrustedExport } = require('../src/main/downloads');
+const TS = 'https://acme.thoughtspot.cloud';
+
+test('an export from the ThoughtSpot origin is trusted, by URL or by blob', () => {
+  assert.equal(isTrustedExport(`${TS}/callosum/v1/export?x=1`, 'Revenue.csv', TS), true);
+  assert.equal(isTrustedExport(`blob:${TS}/0b1c-4d`, 'chart.PNG', TS), true);
+  assert.equal(isTrustedExport(`${TS}/x`, 'report.xlsx', TS), true);
+  assert.equal(isTrustedExport(`${TS}/x`, 'report.pdf', TS), true);
+});
+
+test('the same file from any other origin is not', () => {
+  assert.equal(isTrustedExport('https://evil.example/Revenue.csv', 'Revenue.csv', TS), false);
+  assert.equal(isTrustedExport('blob:https://evil.example/0b1c', 'Revenue.csv', TS), false);
+  assert.equal(isTrustedExport(`${TS}.evil.example/x`, 'Revenue.csv', TS), false);
+  assert.equal(isTrustedExport('data:text/csv,a', 'Revenue.csv', TS), false);
+});
+
+test('an unexpected file type is not, even from the ThoughtSpot origin', () => {
+  assert.equal(isTrustedExport(`${TS}/x`, 'installer.dmg', TS), false);
+  assert.equal(isTrustedExport(`${TS}/x`, 'run.command', TS), false);
+  assert.equal(isTrustedExport(`${TS}/x`, 'report.csv.app', TS), false);
+  assert.equal(isTrustedExport(`${TS}/x`, 'noextension', TS), false);
+});
+
+test('nothing is trusted before an instance is configured, or for a junk URL', () => {
+  assert.equal(isTrustedExport(`${TS}/x`, 'a.csv', null), false);
+  assert.equal(isTrustedExport('not a url', 'a.csv', TS), false);
+});

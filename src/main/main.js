@@ -12,11 +12,57 @@ const { buildMenu } = require('./menu');
 const { attachContextMenu } = require('./contextMenu');
 const { handleDownloads } = require('./downloads');
 
+const { pathToFileURL } = require('url');
+
+// A shipped build must not be drivable from outside. Started with a remote
+// debugging switch, the app would hand its signed-in session to any local
+// process that asked: cookies, conversations, and the privileged API below.
+// The Node-level equivalents (--inspect, NODE_OPTIONS, ELECTRON_RUN_AS_NODE)
+// are turned off in the binary itself, by the fuses in package.json.
+// Development builds keep the switch; it is how the app is debugged.
+if (app.isPackaged) {
+  app.commandLine.removeSwitch('remote-debugging-port');
+  app.commandLine.removeSwitch('remote-debugging-pipe');
+  app.commandLine.removeSwitch('remote-debugging-address');
+}
+
 const INDEX_HTML = path.join(__dirname, '../../build/index.html');
+const INDEX_URL = pathToFileURL(INDEX_HTML).href;
+
+// Whether a URL is the app's own page, ignoring any query or fragment.
+function isAppPage(url) {
+  return typeof url === 'string' && url.split(/[?#]/)[0] === INDEX_URL;
+}
+
+// Every IPC channel below carries privilege: it reads the session, changes the
+// saved instance, opens windows. Only the app's own page, in the main window's
+// top frame, may call them. Nothing else can reach ipcRenderer today — the
+// preload is not injected into subframes or the sign-in window — so this is a
+// second lock rather than the only one.
+function isTrustedSender(event) {
+  const frame = event.senderFrame;
+  return !!mainWindow && !mainWindow.isDestroyed()
+    && event.sender === mainWindow.webContents
+    && !!frame && frame === event.sender.mainFrame
+    && isAppPage(frame.url);
+}
+
+function handle(channel, listener) {
+  ipcMain.handle(channel, (event, ...args) => {
+    if (!isTrustedSender(event)) throw new Error(`Refused ${channel}: untrusted sender`);
+    return listener(event, ...args);
+  });
+}
+
+function on(channel, listener) {
+  ipcMain.on(channel, (event, ...args) => {
+    if (isTrustedSender(event)) listener(event, ...args);
+  });
+}
 const AUTH_LOADING_HTML = path.join(__dirname, 'auth-loading.html');
 // Derived from the updater's repo constant so the allowlist cannot drift away
 // from the release URLs the banner actually hands us.
-const RELEASES_URL_PREFIX = `https://github.com/${updater.REPO}`;
+const RELEASES_URL_PREFIX = `https://github.com/${updater.REPO}/`;
 
 // Match the renderer's --bg for the current appearance, so the window does not
 // flash the wrong color before the first paint. Mirrors styles.css.
@@ -146,7 +192,7 @@ function configureSession() {
     callback({ responseHeaders: headers });
   });
 
-  handleDownloads(defaultSession);
+  handleDownloads(defaultSession, () => currentTsHost);
 }
 
 // ---------- Main window ----------
@@ -173,11 +219,13 @@ function createWindow() {
   mainWindow.loadFile(INDEX_HTML);
   denyWindowOpen(mainWindow.webContents);
 
-  // Keep the main window on the local file:// page at all times.
+  // Keep the main window on the app's own page at all times — that page and no
+  // other local file, since whatever loads in the top frame is handed the
+  // privileged API from the preload.
   // isMainFrame check is critical: will-navigate/will-redirect fire for ALL frames including
   // iframes — without this, the SpotterEmbed iframe's OIDC redirect to Okta gets blocked.
   const blockExternalNavigation = (event, url, isInPlace, isMainFrame) => {
-    if (isMainFrame && !url.startsWith('file://')) {
+    if (isMainFrame && !isAppPage(url)) {
       event.preventDefault();
     }
   };
@@ -245,12 +293,12 @@ function sendToRenderer(channel, payload) {
 
 // ---------- IPC ----------
 
-ipcMain.handle('get-host-url', () => config.read().hostUrl || null);
+handle('get-host-url', () => config.read().hostUrl || null);
 
 // Resolves { ok: true } once the host is saved, or { ok: false, reason } when
 // the probe says it is not a ThoughtSpot instance we can reach — nothing is
 // saved in that case, so a typo is caught here rather than at sign-in.
-ipcMain.handle('set-host-url', async (_event, url) => {
+handle('set-host-url', async (_event, url) => {
   if (typeof url !== 'string' || !isValidHttpsUrl(url)) {
     throw new Error('Invalid URL: must be a valid HTTPS URL');
   }
@@ -262,7 +310,7 @@ ipcMain.handle('set-host-url', async (_event, url) => {
   return { ok: true };
 });
 
-ipcMain.handle('clear-host-url', () => {
+handle('clear-host-url', () => {
   config.update({ hostUrl: undefined, loggedIn: undefined });
   currentTsHost = null;
   return true;
@@ -309,7 +357,7 @@ async function removeAllCookies(ses) {
   }
 }
 
-ipcMain.handle('logout', async () => {
+handle('logout', async () => {
   config.update({ loggedIn: undefined });
 
   if (mainWindow) {
@@ -338,17 +386,17 @@ ipcMain.handle('logout', async () => {
 
 // ---------- Orgs ----------
 
-ipcMain.handle('get-orgs', () => orgs.fetchOrgs());
+handle('get-orgs', () => orgs.fetchOrgs());
 
-ipcMain.handle('get-current-user', () => user.fetchCurrentUser());
+handle('get-current-user', () => user.fetchCurrentUser());
 
-ipcMain.handle('switch-org', (_event, orgId) => orgs.switchOrg(orgId));
+handle('switch-org', (_event, orgId) => orgs.switchOrg(orgId));
 
 // Switching Org reloads the embed, which throws away whatever is on screen. Ask
 // first when there is something to lose. A native sheet rather than an in-page
 // modal: the renderer's chat area belongs to the iframe, and this reads as an
 // app-level decision.
-ipcMain.handle('confirm-org-switch', async (_event, orgName) => {
+handle('confirm-org-switch', async (_event, orgName) => {
   if (!mainWindow || mainWindow.isDestroyed()) return false;
   const { response } = await dialog.showMessageBox(mainWindow, {
     type: 'question',
@@ -361,11 +409,11 @@ ipcMain.handle('confirm-org-switch', async (_event, orgName) => {
   return response === 0;
 });
 
-ipcMain.handle('get-app-version', () => app.getVersion());
+handle('get-app-version', () => app.getVersion());
 
-ipcMain.handle('get-appearance', () => savedAppearance());
+handle('get-appearance', () => savedAppearance());
 
-ipcMain.handle('set-appearance', (_event, appearance) => {
+handle('set-appearance', (_event, appearance) => {
   if (!APPEARANCES.includes(appearance)) return savedAppearance();
   config.update({ appearance });
   // 'updated' fires next, which repaints the window background below.
@@ -373,11 +421,11 @@ ipcMain.handle('set-appearance', (_event, appearance) => {
   return appearance;
 });
 
-ipcMain.handle('get-logged-in', () => config.read().loggedIn || false);
+handle('get-logged-in', () => config.read().loggedIn || false);
 
-ipcMain.handle('is-session-active', () => auth.isSessionActive());
+handle('is-session-active', () => auth.isSessionActive());
 
-ipcMain.handle('set-logged-in', (_event, value) => {
+handle('set-logged-in', (_event, value) => {
   config.update({ loggedIn: !!value });
   return true;
 });
@@ -410,17 +458,17 @@ function clearAnswerReadyBadge() {
   if (app.dock?.getBadge() === BADGE_READY) setBadge('');
 }
 
-ipcMain.on('notify-response-started', () => {
+on('notify-response-started', () => {
   setBadge(BADGE_WORKING);
   badgeTimer = setTimeout(() => setBadge(''), BADGE_WORKING_TIMEOUT_MS);
 });
 
 // The question ended without an answer to announce — it failed.
-ipcMain.on('notify-response-ended', () => setBadge(''));
+on('notify-response-ended', () => setBadge(''));
 
 // Spotter answers can take a while, so users switch away while one is running.
 // Silent when the window already has focus — they can see it themselves.
-ipcMain.on('notify-response-complete', () => {
+on('notify-response-complete', () => {
   if (!mainWindow || mainWindow.isDestroyed() || mainWindow.isFocused()) {
     setBadge('');
     return;
@@ -438,7 +486,7 @@ ipcMain.on('notify-response-complete', () => {
 // staging bug where their /authorize page calls this function from a script that fails to
 // load from CDNjs (the referenced axios version does not exist on that CDN).
 // tsHost is read from the persisted config rather than trusted from the renderer.
-ipcMain.handle('open-auth-window', async () => {
+handle('open-auth-window', async () => {
   const tsHost = config.read().hostUrl;
   if (!tsHost) return { success: false };
   return new Promise((resolve) => {
@@ -531,8 +579,20 @@ ipcMain.handle('open-auth-window', async () => {
       ).catch(() => {});
     });
 
+    // This window has no address bar, and it is where a password gets typed.
+    // The title bar stands in for one: it names the site currently on screen,
+    // taken from the URL rather than from anything the page says about itself.
+    authWin.on('page-title-updated', (event) => event.preventDefault());
+    const showSiteInTitle = (url) => {
+      if (authWin.isDestroyed()) return;
+      let host = '';
+      try { if (protocolOf(url) === 'https:') host = new URL(url).host; } catch { /* keep the default */ }
+      authWin.setTitle(host ? `Sign in — ${host}` : 'Sign in to ThoughtSpot');
+    };
+
     // Detect auth completion: ThoughtSpot redirects back to its main app after OIDC
     authWin.webContents.on('did-navigate', (_e, url) => {
+      showSiteInTitle(url);
       if (protocolOf(url) === 'https:') remotePageShown = true;
       if (
         isSameOrigin(url, tsHost) &&
@@ -583,10 +643,10 @@ function scheduleUpdateChecks() {
   });
 }
 
-ipcMain.handle('check-for-updates', () => checkForUpdatesAndRemember());
-ipcMain.handle('install-update', () => updater.quitAndInstall());
+handle('check-for-updates', () => checkForUpdatesAndRemember());
+handle('install-update', () => updater.quitAndInstall());
 
-ipcMain.handle('open-external', (_event, url) => {
+handle('open-external', (_event, url) => {
   if (typeof url === 'string' && url.startsWith(RELEASES_URL_PREFIX)) {
     shell.openExternal(url);
   }
