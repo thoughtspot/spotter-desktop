@@ -6,6 +6,7 @@ const orgs = require('./orgs');
 const user = require('./user');
 const auth = require('./auth');
 const { protocolOf, isSameOrigin, isValidHttpsUrl } = require('./urls');
+const { CSP_HEADERS, withoutHeaders, withoutWildcardFrameAncestors } = require('./headers');
 const updater = require('./updater');
 const { buildMenu } = require('./menu');
 
@@ -62,53 +63,6 @@ function rememberBounds() {
       config.update({ bounds: mainWindow.getNormalBounds() });
     }
   }, 400);
-}
-
-// ---------- Response header rewriting ----------
-
-const CSP_HEADERS = [
-  'x-frame-options',
-  'content-security-policy',
-  'content-security-policy-report-only',
-];
-
-// Header names arrive in whatever case the server sent, so every lookup here is
-// case-insensitive rather than guessing at spellings.
-function withoutHeaders(responseHeaders, names) {
-  const headers = { ...responseHeaders };
-  for (const key of Object.keys(headers)) {
-    if (names.includes(key.toLowerCase())) delete headers[key];
-  }
-  return headers;
-}
-
-// A policy of `frame-ancestors *` consents to being framed by anyone, and
-// fails here only because `*` matches network schemes and this app's top page
-// is file://. Dropping that directive gives the frame what a browser would. A
-// policy that names its ancestors is a real refusal — an identity provider's
-// sign-in page, say — and is left alone, as is X-Frame-Options alongside it.
-function withoutWildcardFrameAncestors(responseHeaders) {
-  const headers = { ...responseHeaders };
-  let dropped = false;
-  for (const [key, value] of Object.entries(headers)) {
-    const name = key.toLowerCase();
-    if (name !== 'content-security-policy' && name !== 'content-security-policy-report-only') continue;
-    headers[key] = (Array.isArray(value) ? value : [value]).map((policy) => (
-      policy
-        .split(';')
-        .filter((directive) => {
-          const [directiveName, ...sources] = directive.trim().split(/\s+/);
-          const wildcard = directiveName.toLowerCase() === 'frame-ancestors' && sources.includes('*');
-          if (wildcard) dropped = true;
-          return !wildcard;
-        })
-        .join(';')
-    ));
-  }
-  // A CSP frame-ancestors directive takes precedence over X-Frame-Options, so
-  // a browser ignores X-Frame-Options here. Once the directive is gone it would
-  // start applying, and has to go with it.
-  return dropped ? withoutHeaders(headers, ['x-frame-options']) : responseHeaders;
 }
 
 // ---------- Session hardening ----------
@@ -241,18 +195,23 @@ function sendToRenderer(channel, payload) {
 
 ipcMain.handle('get-host-url', () => config.read().hostUrl || null);
 
-ipcMain.handle('set-host-url', (_event, url) => {
+// Resolves { ok: true } once the host is saved, or { ok: false, reason } when
+// the probe says it is not a ThoughtSpot instance we can reach — nothing is
+// saved in that case, so a typo is caught here rather than at sign-in.
+ipcMain.handle('set-host-url', async (_event, url) => {
   if (typeof url !== 'string' || !isValidHttpsUrl(url)) {
     throw new Error('Invalid URL: must be a valid HTTPS URL');
   }
   const origin = new URL(url).origin;
+  const reason = await auth.probeHost(origin);
+  if (reason) return { ok: false, reason };
   config.update({ hostUrl: origin });
   currentTsHost = origin;
-  return true;
+  return { ok: true };
 });
 
 ipcMain.handle('clear-host-url', () => {
-  config.update({ hostUrl: undefined, authToken: undefined, loggedIn: undefined });
+  config.update({ hostUrl: undefined, loggedIn: undefined });
   currentTsHost = null;
   return true;
 });
@@ -299,7 +258,7 @@ async function removeAllCookies(ses) {
 }
 
 ipcMain.handle('logout', async () => {
-  config.update({ authToken: undefined, loggedIn: undefined });
+  config.update({ loggedIn: undefined });
 
   if (mainWindow) {
     try {
@@ -413,6 +372,10 @@ ipcMain.handle('open-auth-window', async () => {
       width: 520,
       height: 680,
       title: 'Sign in to ThoughtSpot',
+      // A child window stays above the main window. On its own it could end up
+      // behind it, leaving the main window's button disabled on "Opening
+      // sign-in window…" with nothing visibly open.
+      parent: mainWindow && !mainWindow.isDestroyed() ? mainWindow : undefined,
       // Without this the window paints its default white before the first
       // document arrives, which reads as a broken window rather than a wait.
       backgroundColor: windowBackground(),
@@ -543,7 +506,19 @@ ipcMain.handle('open-external', (_event, url) => {
 
 // ---------- Lifecycle ----------
 
+// One process per profile. A second launch would share this one's cookie jar
+// and config file, with each writing over the other, so it hands over to the
+// running instance and exits.
+const isPrimaryInstance = app.requestSingleInstanceLock();
+if (!isPrimaryInstance) app.quit();
+app.on('second-instance', () => {
+  // On macOS the app outlives its window, so there may be none to focus.
+  if (BrowserWindow.getAllWindows().length === 0) createWindow();
+  else focusMainWindow();
+});
+
 app.whenReady().then(() => {
+  if (!isPrimaryInstance) return;
   // Before the window exists, so its first paint already uses the saved choice.
   nativeTheme.themeSource = savedAppearance();
   configureSession();

@@ -13,12 +13,14 @@ jobs:
 
       - uses: actions/setup-node@v4
         with:
-          node-version: 20
+          node-version: 22
           cache: npm
 
       - run: npm ci
 
       - run: npm run lint
+
+      - run: npm test
 
       # Catches broken imports and JSX before a release build is attempted.
       - run: npm run build

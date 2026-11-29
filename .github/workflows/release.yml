@@ -18,12 +18,14 @@ jobs:
 
       - uses: actions/setup-node@v4
         with:
-          node-version: 20
+          node-version: 22
           cache: npm
 
       - run: npm ci
 
       - run: npm run lint
+
+      - run: npm test
 
       # Imports the Developer ID certificate into a keychain this workflow owns
       # and exports CSC_KEYCHAIN/CSC_NAME. electron-builder's own import fails on

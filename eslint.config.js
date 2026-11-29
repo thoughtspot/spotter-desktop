@@ -7,7 +7,7 @@ module.exports = [
 
   // Main process and build tooling: CommonJS on Node.
   {
-    files: ['src/main/**/*.js', 'scripts/**/*.js', 'webpack.config.js', 'eslint.config.js'],
+    files: ['src/main/**/*.js', 'test/**/*.js', 'scripts/**/*.js', 'webpack.config.js', 'eslint.config.js'],
     ...js.configs.recommended,
     languageOptions: {
       ecmaVersion: 2023,

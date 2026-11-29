@@ -8,6 +8,7 @@
     "dev": "webpack --mode development --watch & electron .",
     "build": "webpack --mode production",
     "lint": "eslint .",
+    "test": "node --test \"test/*.test.js\"",
     "pack": "webpack --mode production && electron-builder --mac --publish never",
     "release": "webpack --mode production && electron-builder --mac --publish always",
     "postinstall": "electron-builder install-app-deps"
@@ -80,7 +81,7 @@
     "webpack-cli": "^5.1.4"
   },
   "engines": {
-    "node": ">=18.0.0"
+    "node": ">=22.0.0"
   },
   "dependencies": {
     "electron-updater": "^6.8.9"

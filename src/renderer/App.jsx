@@ -1,5 +1,5 @@
 import React, { useEffect, useState, useCallback, useMemo, useRef } from 'react';
-import { init, Action, AuthType, AuthStatus, logout, getSessionInfo } from '@thoughtspot/visual-embed-sdk';
+import { init, Action, AuthType, AuthStatus, SpotterExperienceVersion, logout, getSessionInfo } from '@thoughtspot/visual-embed-sdk';
 import { SpotterEmbed, useEmbedRef } from '@thoughtspot/visual-embed-sdk/react';
 import { useAnswerNotification } from './useAnswerNotification';
 import { useSpotterAnalytics } from './useSpotterAnalytics';
@@ -154,9 +154,16 @@ function SpotterLogo() {
 
 // ---------- Setup page ----------
 
+// Why the main process declined a host, in the user's terms.
+const CONNECT_ERRORS = {
+  unreachable: 'Could not reach that address. Check the URL and your connection.',
+  'not-thoughtspot': 'That address does not look like a ThoughtSpot instance.',
+};
+
 function SetupPage({ onConnect }) {
   const [url, setUrl] = useState('');
   const [error, setError] = useState('');
+  const [checking, setChecking] = useState(false);
 
   const handleSubmit = async (e) => {
     e.preventDefault();
@@ -170,12 +177,17 @@ function SetupPage({ onConnect }) {
       setError('Invalid URL'); return;
     }
     setError('');
+    setChecking(true);
     try {
-      // The main process re-validates and rejects anything that is not HTTPS.
-      await onConnect(cleaned);
+      // The main process re-validates, rejects anything that is not HTTPS, and
+      // checks that a ThoughtSpot instance answers there before saving it.
+      const reason = await onConnect(cleaned);
+      if (reason) setError(CONNECT_ERRORS[reason] ?? CONNECT_ERRORS.unreachable);
     } catch {
       setError('Could not connect to that URL — it must start with https://');
     }
+    // On success this page has already been replaced, and React ignores the update.
+    setChecking(false);
   };
 
   return (
@@ -202,7 +214,9 @@ function SetupPage({ onConnect }) {
               autoFocus
             />
             {error && <p className="setup-error">{error}</p>}
-            <button className="setup-button" type="submit">Connect</button>
+            <button className="setup-button" type="submit" disabled={checking}>
+              {checking ? 'Checking…' : 'Connect'}
+            </button>
           </form>
           <p className="setup-hint">
             This is the URL you use to access ThoughtSpot in your browser
@@ -431,6 +445,11 @@ function SpotterPage({ tsHost, appVersion, onSignOut, onAuthLost }) {
               // rendered inside the iframe, so older clusters simply ignore them.
               updatedSpotterExperience={true}
               showSpotterRadiance={true}
+              // The Spotter surface introduced in 26.11, loaded in place of the
+              // default conversation surface (SDK 1.53+). Older clusters do not
+              // know the flag and keep the surface the options above select,
+              // which is why those stay.
+              spotterExperienceVersion={SpotterExperienceVersion.SPOTTER_2026_11}
               spotterChatConfig={{
                 enableStarterPrompts: true, // 26.8+
                 spotterFileUploadEnabled: true, // 26.6+
@@ -451,6 +470,12 @@ function SpotterPage({ tsHost, appVersion, onSignOut, onAuthLost }) {
                 // Native Spotter ships pinning on; embeds have it off unless
                 // asked (26.10+). Older clusters ignore it.
                 spotterChatPinConfig: { enabled: true },
+                // The settings menu in the sidebar footer. Embeds leave its
+                // entries off: Spotter instructions and the other settings
+                // default to hidden, and the connector marketplace follows the
+                // cluster unless asked for (26.10+). Older clusters ignore both.
+                enableSpotterInstructionAndMoreSettings: true,
+                enableConnectorMarketplace: true,
               }}
               // The sidebar footer's docs/"Best Practices" link points at the
               // ThoughtSpot help site, which has nowhere useful to go from a
@@ -525,9 +550,12 @@ export default function App() {
     return window.electronAPI?.onUpdateAvailable?.(setUpdateInfo);
   }, []);
 
+  // Resolves the reason the host was declined, or null once it is saved.
   const handleConnect = useCallback(async (url) => {
-    await window.electronAPI?.setHostUrl?.(url);
+    const result = await window.electronAPI?.setHostUrl?.(url);
+    if (result && result.ok === false) return result.reason || 'unreachable';
     setTsHost(url);
+    return null;
   }, []);
 
   const handleAuthDone = useCallback(async () => {

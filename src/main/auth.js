@@ -37,4 +37,27 @@ async function isSessionActive() {
   }
 }
 
-module.exports = { isSessionActive };
+// Asked before a host URL is saved, so a mistyped address is reported on the
+// setup screen instead of surfacing later as a sign-in window that goes nowhere.
+//
+// Resolves null when the host looks usable, otherwise why not:
+//   'unreachable'     - no answer at all: wrong name, offline, or timed out
+//   'not-thoughtspot' - a web server answered, but has no such endpoint
+//
+// Only a 404 counts as "not ThoughtSpot". A signed-out cluster answers 401, and
+// one behind a gateway may answer 403 or a redirect; none of those is evidence
+// against it, and wrongly refusing a real instance is worse than letting an odd
+// one through to the sign-in step.
+async function probeHost(origin, fetchImpl = (...args) => session.defaultSession.fetch(...args)) {
+  try {
+    const res = await fetchImpl(`${origin}${IS_ACTIVE_PATH}`, {
+      credentials: 'omit',
+      signal: AbortSignal.timeout(IS_ACTIVE_TIMEOUT_MS),
+    });
+    return res.status === 404 ? 'not-thoughtspot' : null;
+  } catch {
+    return 'unreachable';
+  }
+}
+
+module.exports = { isSessionActive, probeHost };
