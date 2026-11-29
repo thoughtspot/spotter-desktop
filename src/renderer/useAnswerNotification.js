@@ -18,7 +18,20 @@ import { useCallback, useMemo, useRef } from 'react';
 export function useAnswerNotification() {
   const pending = useRef(false);
 
-  const onStart = useCallback(() => { pending.current = true; }, []);
+  const onStart = useCallback(() => {
+    pending.current = true;
+    // Lets the Dock icon show that an answer is on its way.
+    window.electronAPI?.notifyResponseStarted?.();
+  }, []);
+
+  // A question that fails never completes, so nothing would clear the Dock's
+  // "working" badge. Only while one is pending: the embed reports errors that
+  // have nothing to do with a question, too.
+  const onError = useCallback(() => {
+    if (!pending.current) return;
+    pending.current = false;
+    window.electronAPI?.notifyResponseEnded?.();
+  }, []);
 
   const onDone = useCallback(() => {
     if (!pending.current) return;
@@ -33,5 +46,6 @@ export function useAnswerNotification() {
     onSpotterResponseComplete: onDone,
     onSpotterData: onDone,
     onData: onDone,
-  }), [onStart, onDone]);
+    onError,
+  }), [onStart, onDone, onError]);
 }

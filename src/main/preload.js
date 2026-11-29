@@ -22,6 +22,8 @@ contextBridge.exposeInMainWorld('electronAPI', {
   openExternal: (url) => ipcRenderer.invoke('open-external', url),
   // Fire and forget — nothing to await, no reply.
   notifyResponseComplete: () => ipcRenderer.send('notify-response-complete'),
+  notifyResponseStarted: () => ipcRenderer.send('notify-response-started'),
+  notifyResponseEnded: () => ipcRenderer.send('notify-response-ended'),
   getAppVersion: () => ipcRenderer.invoke('get-app-version'),
   // 'system', 'light' or 'dark'.
   getAppearance: () => ipcRenderer.invoke('get-appearance'),

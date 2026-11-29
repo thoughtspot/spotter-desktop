@@ -9,6 +9,8 @@ const { protocolOf, isSameOrigin, isValidHttpsUrl } = require('./urls');
 const { CSP_HEADERS, withoutHeaders, withoutWildcardFrameAncestors } = require('./headers');
 const updater = require('./updater');
 const { buildMenu } = require('./menu');
+const { attachContextMenu } = require('./contextMenu');
+const { handleDownloads } = require('./downloads');
 
 const INDEX_HTML = path.join(__dirname, '../../build/index.html');
 const AUTH_LOADING_HTML = path.join(__dirname, 'auth-loading.html');
@@ -33,6 +35,26 @@ function savedAppearance() {
   return APPEARANCES.includes(appearance) ? appearance : 'system';
 }
 const DEFAULT_BOUNDS = { width: 1440, height: 900 };
+
+// Zoom, in Chromium's levels: 0 is 100% and each step is about 20%. The range
+// is the one browsers offer, roughly 50% to 300%.
+const ZOOM_MIN = -3;
+const ZOOM_MAX = 6;
+const ZOOM_STEP = 0.5;
+
+function savedZoomLevel() {
+  const { zoomLevel } = config.read();
+  return Number.isFinite(zoomLevel) ? Math.min(ZOOM_MAX, Math.max(ZOOM_MIN, zoomLevel)) : 0;
+}
+
+// `change` is a step to move by, or null to go back to 100%.
+function changeZoom(change) {
+  const level = change === null
+    ? 0
+    : Math.min(ZOOM_MAX, Math.max(ZOOM_MIN, savedZoomLevel() + change));
+  config.update({ zoomLevel: level });
+  if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.setZoomLevel(level);
+}
 
 let mainWindow = null;
 let currentTsHost = null;
@@ -123,6 +145,8 @@ function configureSession() {
       : withoutWildcardFrameAncestors(details.responseHeaders);
     callback({ responseHeaders: headers });
   });
+
+  handleDownloads(defaultSession);
 }
 
 // ---------- Main window ----------
@@ -160,20 +184,48 @@ function createWindow() {
   mainWindow.webContents.on('will-navigate', blockExternalNavigation);
   mainWindow.webContents.on('will-redirect', blockExternalNavigation);
 
-  // When the ThoughtSpot session expires, the embedded app sends its own frame
-  // off to the identity provider. That page has no business inside the embed:
-  // it either refuses to be framed and leaves a dead area, or fails with an
-  // error, and if it did render it would be a password form with no address
-  // bar to show whose it is. Stop the navigation and hand the user to the
-  // sign-in window instead. Only the embed frame itself is checked — the chart
-  // frames nested inside it live on other origins by design.
+  // The embed frame leaves the ThoughtSpot origin for one of two reasons, and
+  // neither destination belongs inside it.
+  //
+  // When the session expires, the embedded app sends its own frame off to the
+  // identity provider. That page either refuses to be framed and leaves a dead
+  // area, or fails with an error, and if it did render it would be a password
+  // form with no address bar to show whose it is. The user is handed to the
+  // sign-in window instead.
+  //
+  // Otherwise it is a link in an answer that navigates in place. Followed, it
+  // would replace Spotter with a web page and no way back, so it opens in the
+  // browser.
+  //
+  // The URL alone cannot tell the two apart — the identity provider is whatever
+  // the cluster is configured with — so the navigation is stopped first and the
+  // cluster is asked whether the session is still good. Anything short of a
+  // clear yes is treated as an expiry, which is what every such navigation was
+  // taken for before. Only the embed frame itself is checked — the chart frames
+  // nested inside it live on other origins by design.
   mainWindow.webContents.on('will-frame-navigate', (details) => {
     const { frame, url } = details;
     const isEmbedFrame = frame?.parent && !frame.parent.parent;
     if (!isEmbedFrame || protocolOf(url) === 'about:' || isSameOrigin(url, currentTsHost)) return;
     details.preventDefault();
-    sendToRenderer('session-expired');
+    const protocol = protocolOf(url);
+    const isWebLink = protocol === 'https:' || protocol === 'http:';
+    auth.isSessionActive().then((active) => {
+      if (active === true && isWebLink) shell.openExternal(url);
+      else sendToRenderer('session-expired');
+    });
   });
+
+  attachContextMenu(mainWindow.webContents);
+
+  // Zoom is kept in config rather than left to Chromium, and reapplied on each
+  // load: the window reloads on sign-out and would otherwise snap back.
+  mainWindow.webContents.on('did-finish-load', () => {
+    mainWindow?.webContents.setZoomLevel(savedZoomLevel());
+  });
+
+  // Seeing the window is what the "answer ready" badge was waiting for.
+  mainWindow.on('focus', clearAnswerReadyBadge);
 
   mainWindow.on('resize', rememberBounds);
   mainWindow.on('move', rememberBounds);
@@ -337,11 +389,43 @@ function focusMainWindow() {
   mainWindow.focus();
 }
 
+// The Dock icon says what Spotter is doing while the window is out of sight:
+// "…" while an answer is being generated, then a dot once one is waiting to be
+// read. app.dock only exists on macOS, so the optional call is the platform
+// check throughout.
+const BADGE_WORKING = '…';
+const BADGE_READY = '•';
+// The embed has no single "gave up" signal — a stopped generation or a dropped
+// connection can end a question without a completion event — so the working
+// badge also clears itself rather than risk sitting on the Dock for good.
+const BADGE_WORKING_TIMEOUT_MS = 5 * 60 * 1000;
+let badgeTimer = null;
+
+function setBadge(text) {
+  clearTimeout(badgeTimer);
+  app.dock?.setBadge(text);
+}
+
+function clearAnswerReadyBadge() {
+  if (app.dock?.getBadge() === BADGE_READY) setBadge('');
+}
+
+ipcMain.on('notify-response-started', () => {
+  setBadge(BADGE_WORKING);
+  badgeTimer = setTimeout(() => setBadge(''), BADGE_WORKING_TIMEOUT_MS);
+});
+
+// The question ended without an answer to announce — it failed.
+ipcMain.on('notify-response-ended', () => setBadge(''));
+
 // Spotter answers can take a while, so users switch away while one is running.
 // Silent when the window already has focus — they can see it themselves.
-// app.dock only exists on macOS, so the optional call is the platform check.
 ipcMain.on('notify-response-complete', () => {
-  if (!mainWindow || mainWindow.isDestroyed() || mainWindow.isFocused()) return;
+  if (!mainWindow || mainWindow.isDestroyed() || mainWindow.isFocused()) {
+    setBadge('');
+    return;
+  }
+  setBadge(BADGE_READY);
   new Notification({ title: 'Spotter', body: 'Your answer is ready.' })
     .on('click', focusMainWindow)
     .show();
@@ -426,6 +510,10 @@ ipcMain.handle('open-auth-window', async () => {
       if (!isMainFrame || errorCode === ERR_ABORTED || remotePageShown) return;
       finish({ success: false, reason: 'unreachable' });
     });
+
+    // Paste and copy by mouse matter most here: this is where a password
+    // manager's output or a one-time code gets pasted.
+    attachContextMenu(authWin.webContents);
 
     // Some identity providers open the login step with window.open. Keep it inside
     // this window so the resulting cookies land in the shared session, instead of
@@ -530,6 +618,8 @@ app.whenReady().then(() => {
       const info = await checkForUpdatesAndRemember();
       sendToRenderer('update-available', info || { mode: 'current' });
     },
+    onZoom: changeZoom,
+    zoomStep: ZOOM_STEP,
   });
   createWindow();
   scheduleUpdateChecks();
