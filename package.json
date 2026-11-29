@@ -61,7 +61,7 @@
     "@babel/preset-env": "^7.24.0",
     "@babel/preset-react": "^7.23.0",
     "@fontsource/inter": "^5.2.8",
-    "@thoughtspot/visual-embed-sdk": "^1.53.1",
+    "@thoughtspot/visual-embed-sdk": "^1.54.2",
     "app-builder-bin": "^4.2.0",
     "babel-loader": "^9.1.3",
     "css-loader": "^6.10.0",
